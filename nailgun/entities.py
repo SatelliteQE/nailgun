@@ -41,7 +41,6 @@ from nailgun.entity_mixins import (
     EntitySearchMixin,
     EntityUpdateMixin,
     _get_entity_ids,
-    _payload,
     _poll_task,
     to_json_serializable,  # noqa: F401
 )
@@ -69,7 +68,7 @@ from nailgun.entity_mixins import (
 # touch the product's description.
 
 
-_FAKE_YUM_REPO = 'http://inecas.fedorapeople.org/fakerepos/zoo3/'
+_FAKE_YUM_REPO = 'https://inecas.fedorapeople.org/fakerepos/zoo3/'
 _OPERATING_SYSTEMS = (
     'AIX',
     'Altlinux',
@@ -1826,7 +1825,7 @@ class GCEComputeResource(AbstractComputeResource):
 
     def __init__(self, server_config=None, **kwargs):
         self._fields = {
-            'key_path': entity_fields.StringField(required=True),
+            'key_content': entity_fields.StringField(required=True),
             'zone': entity_fields.StringField(),
         }
         super().__init__(server_config=server_config, **kwargs)
@@ -1835,10 +1834,10 @@ class GCEComputeResource(AbstractComputeResource):
         self._fields['provider_friendly_name'].default = 'GCE'
 
     def read(self, entity=None, attrs=None, ignore=None, params=None):
-        """Make sure, ``key_path`` is in the ignore list for read."""
+        """Make sure, ``key_content`` is in the ignore list for read."""
         if ignore is None:
             ignore = set()
-        ignore.add('key_path')
+        ignore.add('key_content')
         return super().read(entity, attrs, ignore, params)
 
 
@@ -3946,7 +3945,6 @@ class HostCollectionPackage(Entity):
 
     def __init__(self, server_config=None, **kwargs):
         self._fields = {
-            'groups': entity_fields.ListField(),
             'packages': entity_fields.ListField(),
         }
         self._meta = {
@@ -4375,7 +4373,6 @@ class HostPackage(Entity):
     def __init__(self, server_config=None, **kwargs):
         _check_for_value('host', kwargs)
         self._fields = {
-            'groups': entity_fields.ListField(),
             'host': entity_fields.OneToOneField(Host, required=True),
             'packages': entity_fields.ListField(),
         }
@@ -8111,41 +8108,6 @@ class RHCIDeployment(
         return _handle_response(response, self._server_config, synchronous, timeout)
 
 
-class RHCloud(Entity):
-    """A representation of a RHCloud entity."""
-
-    def __init__(self, server_config=None, **kwargs):
-        self._fields = {
-            'organization': entity_fields.OneToOneField(Organization),
-            'location': entity_fields.OneToOneField(Location),
-        }
-        super().__init__(server_config=server_config, **kwargs)
-        self._meta = {'api_path': 'api/v2/rh_cloud'}
-
-    def path(self, which=None):
-        """Extend ``nailgun.entity_mixins.Entity.path``."""
-        if which in ("enable_connector", "advisor_engine_config"):
-            return f'{super().path(which="base")}/{which}'
-        return super().path(which)
-
-    def enable_connector(self, synchronous=True, timeout=None, **kwargs):
-        """Enable RH Cloud connector."""
-        kwargs = kwargs.copy()
-        kwargs.update(self._server_config.get_client_kwargs())
-        kwargs['data'] = {}
-        if data := _payload(self.get_fields(), self.get_values()):
-            kwargs['data'] = data
-        response = client.post(self.path('enable_connector'), **kwargs)
-        return _handle_response(response, self._server_config, synchronous, timeout)
-
-    def advisor_engine_config(self, synchronous=True, timeout=None, **kwargs):
-        """Get advisor engine configuration information."""
-        kwargs = kwargs.copy()
-        kwargs.update(self._server_config.get_client_kwargs())
-        response = client.get(self.path('advisor_engine_config'), **kwargs)
-        return _handle_response(response, self._server_config, synchronous, timeout)
-
-
 class RoleLDAPGroups(Entity):
     """A representation of a Role LDAP Groups entity."""
 
@@ -9292,6 +9254,28 @@ class User(
             'api_path': 'api/v2/users',
         }
         super().__init__(server_config=server_config, **kwargs)
+
+    def search_payload(self, fields=None, query=None):
+        """Translate authentication-source filters into supported API parameters.
+
+        The users collection does not accept ``auth_source_id`` as a filter.
+        Use ``auth_source_ldap_id`` for LDAP sources and scoped search for
+        the Internal source, which is not an LDAP source.
+        """
+        payload = super().search_payload(fields, query)
+        auth_source_id = payload.pop('auth_source_id', None)
+        if auth_source_id is None or 'auth_source_ldap_id' in payload:
+            return payload
+
+        if str(auth_source_id) == '1':
+            source_search = 'auth_source="Internal"'
+            existing_search = payload.get('search')
+            payload['search'] = (
+                f'({existing_search}) and {source_search}' if existing_search else source_search
+            )
+        else:
+            payload['auth_source_ldap_id'] = auth_source_id
+        return payload
 
     def create_payload(self):
         """Wrap submitted data within an extra dict.
