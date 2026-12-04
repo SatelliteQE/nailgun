@@ -9886,6 +9886,11 @@ class InsightsRule(_InsightsAdvisorEntity, EntityReadMixin, EntitySearchMixin):
         response = client.get(self.path('systems'), **self._client_kwargs())
         return _handle_response(response, self._server_config)
 
+    def systems_detail(self, **kwargs):
+        """Return detailed system info for hosts reporting this rule."""
+        response = client.get(self.path('systems_detail'), **self._client_kwargs())
+        return _handle_response(response, self._server_config)
+
     def ack_hosts(self, systems, justification=None, **kwargs):
         """Acknowledge this rule for the given system UUIDs."""
         payload = {'systems': systems, 'justification': justification}
@@ -9895,3 +9900,118 @@ class InsightsRule(_InsightsAdvisorEntity, EntityReadMixin, EntitySearchMixin):
     def search_raw(self, fields=None, query=None):
         """Extend ``EntitySearchMixin.search_raw`` to scope by organization."""
         return client.get(self.path('base'), **self._client_kwargs())
+
+
+class InsightsSystem(_InsightsAdvisorEntity, EntityReadMixin, EntitySearchMixin):
+    """A representation of an Insights Advisor system.
+
+    Supports listing systems and reading per-system reports.
+    """
+
+    def __init__(self, server_config=None, **kwargs):
+        self._fields = {
+            'system_uuid': entity_fields.StringField(),
+        }
+        self._meta = {'api_path': 'insights_cloud/api/insights/v1/system'}
+        super().__init__(server_config=server_config, **kwargs)
+
+    def path(self, which=None):
+        """Extend ``_InsightsAdvisorEntity.path``.
+
+        reports
+            /insights_cloud/api/insights/v1/system/:id/reports/
+        """
+        if which == 'reports':
+            return f'{super().path("self").rstrip("/")}/reports/'
+        return super().path(which)
+
+    def read_raw(self, params=None):
+        """Extend ``EntityReadMixin.read_raw`` to scope by organization."""
+        kwargs = self._client_kwargs()
+        if params is not None:
+            kwargs['params'] = {**kwargs['params'], **params}
+        return client.get(self.path(), **kwargs)
+
+    def read(self, entity=None, attrs=None, ignore=None, params=None):
+        """Extend ``EntityReadMixin.read`` to carry ``organization`` to the new entity."""
+        if entity is None:
+            entity = type(self)(self._server_config, organization=self._organization)
+        return super().read(entity=entity, attrs=attrs, ignore=ignore, params=params)
+
+    def reports(self, **kwargs):
+        """Return the reports for this system."""
+        response = client.get(self.path('reports'), **self._client_kwargs())
+        return _handle_response(response, self._server_config)
+
+    def search_raw(self, fields=None, query=None):
+        """Extend ``EntitySearchMixin.search_raw`` to scope by organization."""
+        return client.get(self.path('base'), **self._client_kwargs())
+
+    def search_json(self, fields=None, query=None):
+        """Extend ``EntitySearchMixin.search_json``.
+
+        Advisor returns ``{'meta': {...}, 'data': [...]}`` where Foreman
+        returns ``{'results': [...]}``.
+        """
+        response = self.search_raw(fields, query)
+        raise_for_status_add_to_exception(response)
+        payload = response.json()
+        return {**payload, 'results': payload['data']}
+
+
+class InsightsStatsOverview(_InsightsAdvisorEntity, EntityReadMixin):
+    """A representation of the Insights Advisor stats/overview endpoint.
+
+    This is a read-only, single-resource endpoint (no id).
+    """
+
+    def __init__(self, server_config=None, **kwargs):
+        self._fields = {
+            'important': entity_fields.IntegerField(),
+            'critical': entity_fields.IntegerField(),
+            'incidents': entity_fields.IntegerField(),
+            'pathways': entity_fields.IntegerField(),
+        }
+        self._meta = {
+            'api_path': 'insights_cloud/api/insights/v1/stats/overview',
+            'read_type': 'base',
+        }
+        super().__init__(server_config=server_config, **kwargs)
+
+    def read_raw(self, params=None):
+        """Extend ``EntityReadMixin.read_raw`` to scope by organization."""
+        kwargs = self._client_kwargs()
+        if params is not None:
+            kwargs['params'] = {**kwargs['params'], **params}
+        return client.get(self.path('base'), **kwargs)
+
+    def read(self, entity=None, attrs=None, ignore=None, params=None):
+        """Extend ``EntityReadMixin.read`` to carry ``organization`` to the new entity."""
+        if entity is None:
+            entity = type(self)(self._server_config, organization=self._organization)
+        return super().read(entity=entity, attrs=attrs, ignore=ignore, params=params)
+
+
+class InsightsAck(_InsightsAdvisorEntity, EntityCreateMixin, EntityDeleteMixin):
+    """A representation of an Insights Advisor rule-level acknowledgement.
+
+    This acks an entire rule (hiding all hosts), as opposed to
+    :class:`InsightsHostAck` which acks a single host for a rule.
+    The id is the rule_id string.
+    """
+
+    def __init__(self, server_config=None, **kwargs):
+        self._fields = {
+            'rule_id': entity_fields.StringField(required=True),
+            'justification': entity_fields.StringField(),
+        }
+        self._meta = {'api_path': 'insights_cloud/api/insights/v1/ack'}
+        super().__init__(server_config=server_config, **kwargs)
+
+    def create_raw(self, create_missing=None):
+        """Extend ``EntityCreateMixin.create_raw`` to scope by organization."""
+        return client.post(self.path('base'), self.create_payload(), **self._client_kwargs())
+
+    def delete_raw(self):
+        """Extend ``EntityDeleteMixin.delete_raw`` to scope by organization."""
+        return client.delete(self.path('self'), **self._client_kwargs())
