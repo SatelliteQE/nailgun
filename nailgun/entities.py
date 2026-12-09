@@ -8135,6 +8135,7 @@ class SmartProxy(
             'url': entity_fields.URLField(required=True),
             'location': entity_fields.OneToManyField(Location),
             'organization': entity_fields.OneToManyField(Organization),
+            'container_registry_auth_enabled': entity_fields.BooleanField(required=False),
         }
         self._meta = {
             'api_path': 'api/v2/smart_proxies',
