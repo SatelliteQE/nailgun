@@ -9762,3 +9762,24 @@ class NotificationRecipients(Entity, EntityReadMixin):
             'read_type': 'base',
         }
         super().__init__(server_config=server_config, **kwargs)
+
+
+class Plugin(
+    Entity,
+    EntitySearchMixin,
+):
+    """A representation of a Plugins entity."""
+
+    def __init__(self, server_config=None, **kwargs):
+        self._fields = {
+            'name': entity_fields.StringField(),
+            'author': entity_fields.StringField(),
+            'description': entity_fields.StringField(),
+            'url': entity_fields.URLField(),
+            'version': entity_fields.StringField(),
+        }
+        self._meta = {
+            'api_path': 'api/v2/plugins',
+        }
+
+        super().__init__(server_config=server_config, **kwargs)
