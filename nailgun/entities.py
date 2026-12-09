@@ -9902,7 +9902,10 @@ class InsightsRule(_InsightsAdvisorEntity, EntityReadMixin, EntitySearchMixin):
         return client.get(self.path(), **kwargs)
 
     def read(self, entity=None, attrs=None, ignore=None, params=None):
-        """Extend ``EntityReadMixin.read`` to carry ``organization`` to the new entity."""
+        """Extend ``EntityReadMixin.read`` to carry ``organization`` and remap ``rule_id``.
+
+        The Insights API returns ``rule_id`` instead of ``id`` in the response.
+        """
         if entity is None:
             try:
                 entity = type(self)(
@@ -9911,6 +9914,10 @@ class InsightsRule(_InsightsAdvisorEntity, EntityReadMixin, EntitySearchMixin):
             except TypeError:
                 entity = type(self)(organization=self._organization)
                 entity._server_config = self._server_config
+        if attrs is None:
+            attrs = self.read_json(params=params)
+        if 'rule_id' in attrs and 'id' not in attrs:
+            attrs['id'] = attrs['rule_id']
         return super().read(entity=entity, attrs=attrs, ignore=ignore, params=params)
 
     def systems(self, **kwargs):
