@@ -9810,7 +9810,13 @@ class InsightsHostAck(
     def read(self, entity=None, attrs=None, ignore=None, params=None):
         """Extend ``EntityReadMixin.read`` to carry ``organization`` to the new entity."""
         if entity is None:
-            entity = type(self)(self._server_config, organization=self._organization)
+            try:
+                entity = type(self)(
+                    server_config=self._server_config, organization=self._organization
+                )
+            except TypeError:
+                entity = type(self)(organization=self._organization)
+                entity._server_config = self._server_config
         return super().read(entity=entity, attrs=attrs, ignore=ignore, params=params)
 
     def update_raw(self, fields=None):
@@ -9846,6 +9852,7 @@ class InsightsRule(_InsightsAdvisorEntity, EntityReadMixin, EntitySearchMixin):
 
     def __init__(self, server_config=None, **kwargs):
         self._fields = {
+            'id': entity_fields.StringField(unique=True),
             'description': entity_fields.StringField(),
             'total_risk': entity_fields.IntegerField(),
             'hosts_acked_count': entity_fields.IntegerField(),
@@ -9878,7 +9885,13 @@ class InsightsRule(_InsightsAdvisorEntity, EntityReadMixin, EntitySearchMixin):
     def read(self, entity=None, attrs=None, ignore=None, params=None):
         """Extend ``EntityReadMixin.read`` to carry ``organization`` to the new entity."""
         if entity is None:
-            entity = type(self)(self._server_config, organization=self._organization)
+            try:
+                entity = type(self)(
+                    server_config=self._server_config, organization=self._organization
+                )
+            except TypeError:
+                entity = type(self)(organization=self._organization)
+                entity._server_config = self._server_config
         return super().read(entity=entity, attrs=attrs, ignore=ignore, params=params)
 
     def systems(self, **kwargs):
@@ -9935,7 +9948,13 @@ class InsightsSystem(_InsightsAdvisorEntity, EntityReadMixin, EntitySearchMixin)
     def read(self, entity=None, attrs=None, ignore=None, params=None):
         """Extend ``EntityReadMixin.read`` to carry ``organization`` to the new entity."""
         if entity is None:
-            entity = type(self)(self._server_config, organization=self._organization)
+            try:
+                entity = type(self)(
+                    server_config=self._server_config, organization=self._organization
+                )
+            except TypeError:
+                entity = type(self)(organization=self._organization)
+                entity._server_config = self._server_config
         return super().read(entity=entity, attrs=attrs, ignore=ignore, params=params)
 
     def reports(self, **kwargs):
@@ -9988,7 +10007,13 @@ class InsightsStatsOverview(_InsightsAdvisorEntity, EntityReadMixin):
     def read(self, entity=None, attrs=None, ignore=None, params=None):
         """Extend ``EntityReadMixin.read`` to carry ``organization`` to the new entity."""
         if entity is None:
-            entity = type(self)(self._server_config, organization=self._organization)
+            try:
+                entity = type(self)(
+                    server_config=self._server_config, organization=self._organization
+                )
+            except TypeError:
+                entity = type(self)(organization=self._organization)
+                entity._server_config = self._server_config
         return super().read(entity=entity, attrs=attrs, ignore=ignore, params=params)
 
 
@@ -10007,6 +10032,17 @@ class InsightsAck(_InsightsAdvisorEntity, EntityCreateMixin, EntityDeleteMixin):
         }
         self._meta = {'api_path': 'insights_cloud/api/insights/v1/ack'}
         super().__init__(server_config=server_config, **kwargs)
+
+    def path(self, which=None):
+        """Extend ``_InsightsAdvisorEntity.path`` to use ``rule_id`` as the identifier.
+
+        The ack endpoint uses the rule_id string in the URL path rather than
+        a numeric id: ``/insights_cloud/api/insights/v1/ack/{rule_id}/``.
+        """
+        if which == 'self' or (which is None and hasattr(self, 'rule_id')):
+            base = urljoin(f'{self._server_config.url}/', self._meta['api_path'])
+            return f'{base}/{self.rule_id}/'
+        return super().path(which)
 
     def create_raw(self, create_missing=None):
         """Extend ``EntityCreateMixin.create_raw`` to scope by organization."""
