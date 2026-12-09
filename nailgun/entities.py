@@ -10031,7 +10031,10 @@ class InsightsStatsOverview(_InsightsAdvisorEntity, EntityReadMixin):
         return client.get(self.path('base'), **kwargs)
 
     def read(self, entity=None, attrs=None, ignore=None, params=None):
-        """Extend ``EntityReadMixin.read`` to carry ``organization`` to the new entity."""
+        """Extend ``EntityReadMixin.read`` to carry ``organization`` and ignore ``id``.
+
+        This is a singleton endpoint that returns aggregate counts with no ``id``.
+        """
         if entity is None:
             try:
                 entity = type(self)(
@@ -10040,6 +10043,9 @@ class InsightsStatsOverview(_InsightsAdvisorEntity, EntityReadMixin):
             except TypeError:
                 entity = type(self)(organization=self._organization)
                 entity._server_config = self._server_config
+        if ignore is None:
+            ignore = set()
+        ignore.add('id')
         return super().read(entity=entity, attrs=attrs, ignore=ignore, params=params)
 
 
