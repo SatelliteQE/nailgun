@@ -9762,13 +9762,32 @@ class _InsightsAdvisorEntity(Entity):
         self._organization = kwargs.pop('organization', None)
         super().__init__(server_config=server_config, **kwargs)
 
+    def get_values(self):
+        """Extend ``Entity.get_values`` to exclude ``_organization``.
+
+        ``_organization`` is stored as a private instance attribute and used
+        only in ``_client_kwargs`` as a query parameter.  It must not leak
+        into ``create_payload`` / ``update_payload`` because it is an
+        entity object that cannot be JSON-serialized.
+        """
+        values = super().get_values()
+        values.pop('_organization', None)
+        return values
+
     def path(self, which=None):
         """Extend ``nailgun.entity_mixins.Entity.path`` to keep the trailing slash."""
         return f'{super().path(which)}/'
 
     def _client_kwargs(self):
-        """Return client kwargs with ``organization_id`` in the query string."""
+        """Return client kwargs with ``organization_id`` in the query string.
+
+        The Insights Cloud proxy endpoints require an explicit
+        ``Accept: application/json`` header to return JSON instead of HTML.
+        """
         kwargs = self._server_config.get_client_kwargs()
+        headers = kwargs.pop('headers', {})
+        headers.setdefault('Accept', 'application/json')
+        kwargs['headers'] = headers
         if self._organization is not None:
             kwargs['params'] = {
                 **(kwargs.get('params') or {}),
