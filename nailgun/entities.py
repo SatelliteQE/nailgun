@@ -3108,6 +3108,8 @@ class ContentView(
 
         content_view_versions
             /content_views/<id>/content_view_versions
+        history
+            /content_views/<id>/history
         publish
             /content_views/<id>/publish
         remove
@@ -3119,11 +3121,24 @@ class ContentView(
         if which in (
             'content_view_versions',
             'copy',
+            'history',
             'publish',
             'remove',
         ):
             return f'{super().path(which="self")}/{which}'
         return super().path(which)
+
+    def history(self, params=None):
+        """Return the requested page of content view history entries.
+
+        :param params: Optional query parameters, such as ``page`` and ``per_page``.
+        :return: A list of history entries.
+        :raises: ``requests.exceptions.HTTPError`` on an HTTP 4XX or 5XX response.
+        """
+        response = client.get(
+            self.path('history'), params=params, **self._server_config.get_client_kwargs()
+        )
+        return _handle_response(response, self._server_config)['results']
 
     def publish(self, synchronous=True, timeout=None, **kwargs):
         """Publish an existing content view.
