@@ -9838,6 +9838,18 @@ class InsightsHostAck(
                 entity._server_config = self._server_config
         return super().read(entity=entity, attrs=attrs, ignore=ignore, params=params)
 
+    def update(self, fields=None):
+        """Override to do a fresh read after update.
+
+        The hostack PUT endpoint returns a partial response (only ``id``
+        plus the updated fields).  ``EntityUpdateMixin.update`` would pass
+        that partial dict as *attrs* to ``read()``, which then fails with
+        ``KeyError`` for the missing fields.  Work around this by issuing
+        a separate GET after the update.
+        """
+        self.update_json(fields)
+        return self.read()
+
     def update_raw(self, fields=None):
         """Extend ``EntityUpdateMixin.update_raw`` to scope by organization."""
         return client.put(self.path('self'), self.update_payload(fields), **self._client_kwargs())
