@@ -3109,6 +3109,8 @@ class ContentView(
 
         content_view_versions
             /content_views/<id>/content_view_versions
+        history
+            /content_views/<id>/history
         publish
             /content_views/<id>/publish
         remove
@@ -3120,11 +3122,24 @@ class ContentView(
         if which in (
             'content_view_versions',
             'copy',
+            'history',
             'publish',
             'remove',
         ):
             return f'{super().path(which="self")}/{which}'
         return super().path(which)
+
+    def history(self, params=None):
+        """Return the requested page of content view history entries.
+
+        :param params: Optional query parameters, such as ``page`` and ``per_page``.
+        :return: A list of history entries.
+        :raises: ``requests.exceptions.HTTPError`` on an HTTP 4XX or 5XX response.
+        """
+        response = client.get(
+            self.path('history'), params=params, **self._server_config.get_client_kwargs()
+        )
+        return _handle_response(response, self._server_config)['results']
 
     def publish(self, synchronous=True, timeout=None, **kwargs):
         """Publish an existing content view.
@@ -9881,4 +9896,25 @@ class NotificationRecipients(Entity, EntityReadMixin):
             'api_path': '/notification_recipients',
             'read_type': 'base',
         }
+        super().__init__(server_config=server_config, **kwargs)
+
+
+class Plugin(
+    Entity,
+    EntitySearchMixin,
+):
+    """A representation of a Plugins entity."""
+
+    def __init__(self, server_config=None, **kwargs):
+        self._fields = {
+            'name': entity_fields.StringField(),
+            'author': entity_fields.StringField(),
+            'description': entity_fields.StringField(),
+            'url': entity_fields.URLField(),
+            'version': entity_fields.StringField(),
+        }
+        self._meta = {
+            'api_path': 'api/v2/plugins',
+        }
+
         super().__init__(server_config=server_config, **kwargs)

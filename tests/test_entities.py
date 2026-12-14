@@ -156,6 +156,7 @@ class InitTestCase(TestCase):
                 entities.Ping,
                 entities.Package,
                 entities.PackageGroup,
+                entities.Plugin,
                 entities.Product,
                 entities.ProductBulkAction,
                 entities.PuppetClass,
@@ -2616,6 +2617,24 @@ class ContentViewTestCase(TestCase):
             ],
             "solve_dependencies": False,
         }
+
+    def test_history(self):
+        """Fetch history entries using the content view's connection settings."""
+        params = {'page': 2}
+        response = mock.Mock()
+        response.headers = {'content-type': 'application/json'}
+
+        for entries in ([], [{'action': 'publish'}]):
+            with self.subTest(entries=entries):
+                response.json.return_value = {'results': entries}
+                with mock.patch.object(client, 'get', return_value=response) as get:
+                    self.assertEqual(self.cv.history(params=params), entries)
+
+                get.assert_called_once_with(
+                    f'{self.cv.path()}/history',
+                    params=params,
+                    **self.server_config.get_client_kwargs(),
+                )
 
     def test_read(self):
         """Check that helper method is sane."""
