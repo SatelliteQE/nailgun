@@ -156,6 +156,7 @@ class InitTestCase(TestCase):
                 entities.Ping,
                 entities.Package,
                 entities.PackageGroup,
+                entities.Plugin,
                 entities.Product,
                 entities.ProductBulkAction,
                 entities.PuppetClass,
