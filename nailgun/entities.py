@@ -42,6 +42,7 @@ from nailgun.entity_mixins import (
     _get_entity_ids,
     _payload,
     _poll_task,
+    raise_for_status_add_to_exception,
     to_json_serializable,  # noqa: F401
 )
 
@@ -122,7 +123,8 @@ def _handle_response(response, server_config, synchronous=False, timeout=None):
         )
     if response.status_code == NO_CONTENT:
         return
-    if 'application/json' in response.headers.get('content-type', '').lower():
+    content_type = response.headers.get('content-type', '').lower()
+    if 'application/json' in content_type or 'application/vnd.api+json' in content_type:
         return response.json()
     elif isinstance(response.content, bytes):
         return response.content.decode('utf-8')
@@ -9649,3 +9651,566 @@ class Plugin(
         }
 
         super().__init__(server_config=server_config, **kwargs)
+
+
+class _InsightsVulnerabilityEntity(Entity):
+    """Base for the Vulnerability entities under ``insights_cloud/api/vulnerability/v1``.
+
+    These routes differ from the Foreman/Katello API in three ways the stock
+    mixins don't handle: the organization is a query parameter rather than
+    part of the request body, the JSON:API backend requires an
+    ``application/vnd.api+json`` content type on every request, and the paths
+    carry no trailing slash.
+    """
+
+    def __init__(self, server_config=None, **kwargs):
+        self._organization = kwargs.pop('organization', None)
+        super().__init__(server_config=server_config, **kwargs)
+
+    def get_values(self):
+        """Extend ``Entity.get_values`` to exclude ``_organization``.
+
+        ``_organization`` is used only by ``_client_kwargs`` as a query
+        parameter and must not leak into request payloads.
+        """
+        values = super().get_values()
+        values.pop('_organization', None)
+        return values
+
+    def path(self, which=None):
+        """Extend ``nailgun.entity_mixins.Entity.path`` to build self paths by concatenation.
+
+        Unlike ``urljoin``, plain concatenation keeps an ID that begins with
+        ``//`` on the configured server instead of resolving it as a new URL
+        authority. Character-level quoting is left to the requests library,
+        which re-quotes unsafe characters when the request is sent.
+        """
+        if (which == 'self' or which is None) and hasattr(self, 'id'):
+            base = urljoin(f'{self._server_config.url}/', self._meta['api_path'])
+            return f'{base}/{self.id}'
+        return super().path(which)
+
+    def _client_kwargs(self, params=None):
+        """Return client kwargs with ``organization_id`` in the query string.
+
+        The Insights Cloud proxy endpoints require an explicit
+        ``Accept: application/json`` header to return JSON instead of HTML,
+        and the Vulnerability backend rejects a plain ``application/json``
+        body with a 415. Headers already present on the server config are
+        copied, not mutated, and win over the defaults.
+        """
+        kwargs = self._server_config.get_client_kwargs()
+        headers = dict(kwargs.pop('headers', None) or {})
+        headers.setdefault('Accept', 'application/json')
+        headers.setdefault('content-type', 'application/vnd.api+json')
+        kwargs['headers'] = headers
+        query = dict(kwargs.pop('params', None) or {})
+        if params:
+            query.update(params)
+        if self._organization is not None:
+            query['organization_id'] = self._organization.id
+        if query:
+            kwargs['params'] = query
+        return kwargs
+
+    def read_raw(self, params=None):
+        """Extend ``EntityReadMixin.read_raw`` to scope by organization."""
+        return client.get(
+            self.path(self._meta.get('read_type', 'self')), **self._client_kwargs(params)
+        )
+
+    def read(self, entity=None, attrs=None, ignore=None, params=None):
+        """Extend ``EntityReadMixin.read`` to carry ``organization`` to the new entity."""
+        if entity is None:
+            entity = type(self)(server_config=self._server_config, organization=self._organization)
+        return super().read(entity=entity, attrs=attrs, ignore=ignore, params=params)
+
+    def search_raw(self, fields=None, query=None):
+        """Extend ``EntitySearchMixin.search_raw`` to scope by organization.
+
+        The Vulnerability API has no search syntax: ``query`` is passed
+        through as plain query parameters (e.g. ``filter``, ``limit``,
+        ``offset``).
+        """
+        return client.get(self.path('base'), **self._client_kwargs(query))
+
+    def search_json(self, fields=None, query=None):
+        """Extend ``EntitySearchMixin.search_json``.
+
+        The Vulnerability API returns ``{'meta': {...}, 'data': [...]}`` where
+        Foreman returns ``{'results': [...]}``.
+        """
+        response = self.search_raw(fields, query)
+        raise_for_status_add_to_exception(response)
+        payload = response.json()
+        if isinstance(payload, dict) and 'data' in payload:
+            return {**payload, 'results': payload['data']}
+        return payload
+
+
+class VulnerabilitySystem(_InsightsVulnerabilityEntity, EntityReadMixin):
+    """A representation of a Vulnerability Engine Manager system.
+
+    The ``id`` is the system's inventory ID. Listing systems and reading a
+    single system's details are supported, as are the system-scoped CVE list
+    endpoints and opting a system out of vulnerability analysis.
+
+    Usage::
+
+        org = Organization(...).read()
+        system = VulnerabilitySystem(server_config=cfg, organization=org, id=uuid).read()
+        system.set_opt_out()
+    """
+
+    def __init__(self, server_config=None, **kwargs):
+        self._fields = {
+            'id': entity_fields.StringField(unique=True),
+            'insights_id': entity_fields.StringField(),
+            'host_type': entity_fields.StringField(),
+            'opt_out': entity_fields.BooleanField(),
+            'os': entity_fields.StringField(),
+        }
+        self._meta = {'api_path': 'insights_cloud/api/vulnerability/v1/systems'}
+        super().__init__(server_config=server_config, **kwargs)
+
+    def path(self, which=None):
+        """Extend ``_InsightsVulnerabilityEntity.path``.
+
+        cves
+            /insights_cloud/api/vulnerability/v1/systems/:id/cves
+        cves_ids
+            /insights_cloud/api/vulnerability/v1/systems/:id/cves/ids
+        opt_out
+            /insights_cloud/api/vulnerability/v1/systems/opt_out
+        """
+        if which == 'cves':
+            return f'{super().path("self")}/cves'
+        if which == 'cves_ids':
+            return f'{super().path("self")}/cves/ids'
+        if which == 'opt_out':
+            return f'{super().path("base")}/opt_out'
+        return super().path(which)
+
+    def read_json(self, params=None):
+        """Extend ``EntityReadMixin.read_json`` to unwrap the ``data`` envelope.
+
+        The read response identifies the system by ``insights_id`` and carries
+        no ``id``, so the requested inventory ID is injected instead.
+        """
+        return {**super().read_json(params=params)['data'], 'id': self.id}
+
+    def cves(self, **params):
+        """Return the CVEs affecting this system.
+
+        :param params: Query parameters (e.g. ``filter``, ``limit``, ``offset``).
+        :return: The response payload with ``data`` and ``meta`` keys.
+        """
+        response = client.get(self.path('cves'), **self._client_kwargs(params))
+        return _handle_response(response, self._server_config)
+
+    def cves_ids(self, **params):
+        """Return the IDs of the CVEs affecting this system.
+
+        :param params: Query parameters (e.g. ``filter``, ``limit``, ``offset``).
+        :return: The response payload with ``data`` and ``meta`` keys.
+        """
+        response = client.get(self.path('cves_ids'), **self._client_kwargs(params))
+        return _handle_response(response, self._server_config)
+
+    def set_opt_out(self, opt_out=True):
+        """Opt this system out of vulnerability analysis, or back in.
+
+        Named ``set_opt_out`` rather than ``opt_out`` because the ``opt_out``
+        field (the system's current opt-out state, as returned by the API)
+        would shadow a method of the same name once populated by ``read()``.
+
+        :param opt_out: Should the system be excluded from analysis?
+        :return: The list of inventory IDs just updated.
+        """
+        response = client.patch(
+            self.path('opt_out'),
+            json={'inventory_id': self.id, 'opt_out': opt_out},
+            **self._client_kwargs(),
+        )
+        return _handle_response(response, self._server_config)['updated']
+
+
+class VulnerabilityCVE(_InsightsVulnerabilityEntity, EntityReadMixin):
+    """A representation of a Vulnerability Engine Manager CVE.
+
+    The ``id`` is the CVE ID string, e.g. ``CVE-2018-10896``. Reading a
+    CVE's details, listing the systems it affects, and setting its
+    account-wide business risk and status are supported.
+
+    Usage::
+
+        cve = VulnerabilityCVE(server_config=cfg, organization=org, id='CVE-2018-10896')
+        cve.read().cvss3_score
+        cve.set_business_risk(business_risk_id=2, business_risk_text='exposed')
+    """
+
+    def __init__(self, server_config=None, **kwargs):
+        self._fields = {
+            'id': entity_fields.StringField(unique=True),
+            'synopsis': entity_fields.StringField(),
+            'description': entity_fields.StringField(),
+            'impact': entity_fields.StringField(),
+            'cvss3_score': entity_fields.StringField(),
+            'business_risk_id': entity_fields.IntegerField(),
+            'status_id': entity_fields.IntegerField(),
+            'systems_status_detail': entity_fields.DictField(),
+        }
+        self._meta = {'api_path': 'insights_cloud/api/vulnerability/v1/cves'}
+        super().__init__(server_config=server_config, **kwargs)
+
+    def path(self, which=None):
+        """Extend ``_InsightsVulnerabilityEntity.path``.
+
+        affected_systems
+            /insights_cloud/api/vulnerability/v1/cves/:id/affected_systems
+        affected_systems_ids
+            /insights_cloud/api/vulnerability/v1/cves/:id/affected_systems/ids
+        business_risk
+            /insights_cloud/api/vulnerability/v1/cves/business_risk
+        status
+            /insights_cloud/api/vulnerability/v1/cves/status
+        """
+        if which == 'affected_systems':
+            return f'{super().path("self")}/affected_systems'
+        if which == 'affected_systems_ids':
+            return f'{super().path("self")}/affected_systems/ids'
+        if which == 'business_risk':
+            return f'{super().path("base")}/business_risk'
+        if which == 'status':
+            return f'{super().path("base")}/status'
+        return super().path(which)
+
+    def read_json(self, params=None):
+        """Extend ``EntityReadMixin.read_json`` to unwrap the JSON:API payload."""
+        payload = super().read_json(params=params)['data']
+        return {**payload.get('attributes', {}), 'id': payload['id'], 'type': payload.get('type')}
+
+    def affected_systems(self, **params):
+        """Return the systems affected by this CVE.
+
+        :param params: Query parameters (e.g. ``filter``, ``limit``, ``offset``).
+        :return: The response payload with ``data`` and ``meta`` keys.
+        """
+        response = client.get(self.path('affected_systems'), **self._client_kwargs(params))
+        return _handle_response(response, self._server_config)
+
+    def affected_systems_ids(self, **params):
+        """Return the IDs of the systems affected by this CVE.
+
+        :param params: Query parameters (e.g. ``filter``, ``limit``, ``offset``).
+        :return: The response payload with ``data`` and ``meta`` keys.
+        """
+        response = client.get(self.path('affected_systems_ids'), **self._client_kwargs(params))
+        return _handle_response(response, self._server_config)
+
+    def set_business_risk(self, business_risk_id, business_risk_text=None):
+        """Set the account-wide business risk for this CVE.
+
+        :param business_risk_id: The business risk ID to set; see the
+            ``VulnerabilityBusinessRisk`` catalog for the valid values.
+        :param business_risk_text: Optional justification text.
+        :return: The list of updated CVE IDs.
+        """
+        response = client.patch(
+            self.path('business_risk'),
+            json={
+                'cve': self.id,
+                'business_risk_id': business_risk_id,
+                'business_risk_text': business_risk_text,
+            },
+            **self._client_kwargs(),
+        )
+        return _handle_response(response, self._server_config)['updated']
+
+    def set_status(self, status_id, status_text=None):
+        """Set the account-wide status for this CVE.
+
+        :param status_id: The status ID to set; see the
+            ``VulnerabilityStatus`` catalog for the valid values.
+        :param status_text: Optional justification text.
+        :return: The list of updated CVE IDs.
+        """
+        response = client.patch(
+            self.path('status'),
+            json={
+                'cve': self.id,
+                'status_id': status_id,
+                'status_text': status_text,
+            },
+            **self._client_kwargs(),
+        )
+        return _handle_response(response, self._server_config)['updated']
+
+
+class VulnerabilityOverview(_InsightsVulnerabilityEntity):
+    """A representation of the Vulnerability Engine Manager's CVE overview.
+
+    The overview lists all CVEs known to the account, together with the
+    Advisor rules that mitigate them. Listing (``search_json``), filtering
+    to a specific set of CVEs, and listing CVE IDs are supported.
+    """
+
+    def __init__(self, server_config=None, **kwargs):
+        self._fields = {}
+        self._meta = {'api_path': 'insights_cloud/api/vulnerability/v1/vulnerabilities/cves'}
+        super().__init__(server_config=server_config, **kwargs)
+
+    def path(self, which=None):
+        """Extend ``_InsightsVulnerabilityEntity.path``.
+
+        ids
+            /insights_cloud/api/vulnerability/v1/vulnerabilities/cves/ids
+        """
+        if which == 'ids':
+            return f'{super().path("base")}/ids'
+        return super().path(which)
+
+    def filter(self, cve_list, **params):
+        """Return the overview restricted to the given CVE IDs.
+
+        The endpoint is a POST, but no state is changed: the ``cve_list``
+        body just restricts the same list response the GET returns.
+
+        :param cve_list: The CVE IDs to restrict the overview to.
+        :param params: Optional query parameters (e.g. ``limit``, ``offset``).
+        :return: The response payload with ``data`` and ``meta`` keys.
+        """
+        response = client.post(
+            self.path('base'), json={'cve_list': list(cve_list)}, **self._client_kwargs(params)
+        )
+        return _handle_response(response, self._server_config)
+
+    def ids(self, **params):
+        """Return the IDs of all CVEs in the overview.
+
+        :param params: Query parameters (e.g. ``filter``, ``limit``, ``offset``).
+        :return: The response payload with ``data`` and ``meta`` keys.
+        """
+        response = client.get(self.path('ids'), **self._client_kwargs(params))
+        return _handle_response(response, self._server_config)
+
+
+class VulnerabilityDashbar(_InsightsVulnerabilityEntity, EntityReadMixin):
+    """A representation of the Vulnerability Engine Manager dashboard summary.
+
+    This is a read-only, single-resource endpoint (no id).
+    """
+
+    def __init__(self, server_config=None, **kwargs):
+        self._fields = {
+            'critical_cves': entity_fields.IntegerField(),
+            'important_cves': entity_fields.IntegerField(),
+            'exploitable_cves': entity_fields.IntegerField(),
+            'cves_with_rule': entity_fields.IntegerField(),
+        }
+        self._meta = {
+            'api_path': 'insights_cloud/api/vulnerability/v1/dashbar',
+            'read_type': 'base',
+        }
+        super().__init__(server_config=server_config, **kwargs)
+
+
+class VulnerabilityBusinessRisk(_InsightsVulnerabilityEntity):
+    """The fixed business-risk catalog used when triaging CVEs.
+
+    Use ``search_json()`` to list the catalog entries.
+    """
+
+    def __init__(self, server_config=None, **kwargs):
+        self._fields = {
+            'id': entity_fields.IntegerField(unique=True),
+            'name': entity_fields.StringField(),
+        }
+        self._meta = {
+            'api_path': 'insights_cloud/api/vulnerability/v1/business_risk',
+        }
+        super().__init__(server_config=server_config, **kwargs)
+
+
+class VulnerabilityStatus(_InsightsVulnerabilityEntity):
+    """The fixed CVE status catalog.
+
+    Also provides the system-scoped CVE status update, a PATCH to the same
+    ``/status`` path. Use ``search_json()`` to list the catalog entries.
+    """
+
+    def __init__(self, server_config=None, **kwargs):
+        self._fields = {
+            'id': entity_fields.IntegerField(unique=True),
+            'name': entity_fields.StringField(),
+        }
+        self._meta = {
+            'api_path': 'insights_cloud/api/vulnerability/v1/status',
+        }
+        super().__init__(server_config=server_config, **kwargs)
+
+    def set_system_status(self, cve, inventory_id, status_id, status_text=None):
+        """Set the status of a CVE for a specific system.
+
+        :param cve: The CVE ID to update.
+        :param inventory_id: The inventory ID of the system whose CVE status
+            is updated.
+        :param status_id: The status ID to set; see the catalog entries
+            returned by ``search_json()`` for the valid values.
+        :param status_text: Optional justification text.
+        :return: The list of updated ``{'cve', 'inventory_id'}`` pairs.
+        """
+        response = client.patch(
+            self.path('base'),
+            json={
+                'cve': cve,
+                'inventory_id': inventory_id,
+                'status_id': status_id,
+                'status_text': status_text,
+            },
+            **self._client_kwargs(),
+        )
+        return _handle_response(response, self._server_config)['updated']
+
+
+class VulnerabilityFeature(_InsightsVulnerabilityEntity):
+    """A representation of a Vulnerability Engine Manager feature flag.
+
+    Only ``cves_without_errata`` exists: it controls whether CVEs without
+    errata are included in results. The API exposes no GET for the current
+    state; the state is reported in the ``meta`` of list endpoints instead.
+    """
+
+    def __init__(self, server_config=None, **kwargs):
+        self._fields = {
+            'id': entity_fields.StringField(unique=True),
+        }
+        self._meta = {
+            'api_path': 'insights_cloud/api/vulnerability/v1/feature',
+        }
+        super().__init__(server_config=server_config, **kwargs)
+
+    def toggle(self, enable):
+        """Toggle this feature on or off.
+
+        :param enable: Should the feature be enabled?
+        :return: The dict mapping the feature name to its new state.
+        """
+        response = client.patch(self.path('self'), json={'enable': enable}, **self._client_kwargs())
+        return _handle_response(response, self._server_config)['updated']
+
+
+class VulnerabilityPlaybook(_InsightsVulnerabilityEntity):
+    """A representation of remediation playbook templates for an Advisor rule.
+
+    The ``id`` is the Advisor rule ID, e.g.
+    ``CVE_2015_3456|VENOM_CVE_2015_3456``. Use ``templates()`` to list the
+    playbook templates for the rule.
+    """
+
+    def __init__(self, server_config=None, **kwargs):
+        self._fields = {
+            'id': entity_fields.StringField(unique=True),
+        }
+        self._meta = {
+            'api_path': 'insights_cloud/api/vulnerability/v1/playbooks/templates',
+        }
+        super().__init__(server_config=server_config, **kwargs)
+
+    def templates(self, **params):
+        """Return the playbook templates for this rule.
+
+        :param params: Query parameters (e.g. ``limit``, ``offset``).
+        :return: The response payload with ``data`` and ``meta`` keys.
+        """
+        response = client.get(self.path('self'), **self._client_kwargs(params))
+        return _handle_response(response, self._server_config)
+
+
+class PersonalAccessToken(Entity, EntityCreateMixin, EntityDeleteMixin):
+    """A representation of a user's personal access token.
+
+    The ``token_value`` field is populated only by :meth:`create`: the API
+    returns the token value exactly once, when the token is created. It is
+    excluded from ``__repr__`` and ``to_json()`` so the secret does not leak
+    into logs; the attribute itself remains available.
+
+    Usage::
+
+        user = User(server_config=cfg, id=6, login='alice', password='...').read()
+        token = PersonalAccessToken(
+            server_config=cfg, user_id=user.id, name='my-token'
+        ).create()
+        token.token_value
+    """
+
+    def __init__(self, server_config=None, **kwargs):
+        self._fields = {
+            'id': entity_fields.IntegerField(unique=True),
+            'name': entity_fields.StringField(required=True),
+            'user_id': entity_fields.IntegerField(required=True),
+            'token_value': entity_fields.StringField(),
+            'expires_at': entity_fields.StringField(),
+        }
+        self._meta = {'api_path': 'api/v2/users'}
+        super().__init__(server_config=server_config, **kwargs)
+
+    def get_values(self):
+        """Extend ``Entity.get_values`` to exclude the secret ``token_value``.
+
+        Excluded here means ``__repr__`` and ``to_json()`` never include it;
+        the ``token_value`` attribute itself stays available to the caller.
+        """
+        values = super().get_values()
+        values.pop('token_value', None)
+        return values
+
+    def create_missing(self):
+        """Extend ``EntityCreateMixin.create_missing`` to require an explicit ``user_id``.
+
+        A generated ``user_id`` would point the creation at an arbitrary,
+        nonexistent user, so it must be provided explicitly.
+        """
+        if not hasattr(self, 'user_id'):
+            raise ValueError(
+                'user_id must be provided explicitly: a generated value would target a nonexistent user'
+            )
+        super().create_missing()
+
+    def path(self, which=None):
+        """Extend ``nailgun.entity_mixins.Entity.path``.
+
+        base
+            /api/v2/users/:user_id/personal_access_tokens
+        self
+            /api/v2/users/:user_id/personal_access_tokens/:id
+
+        The ``id`` is concatenated rather than passed through ``urljoin`` so
+        a value beginning with ``//`` stays on the configured server instead
+        of resolving as a new URL authority.
+        """
+        base = urljoin(f'{self._server_config.url}/', self._meta['api_path'])
+        base = f'{base}/{self.user_id}/personal_access_tokens'
+        if (which == 'self' or which is None) and hasattr(self, 'id'):
+            return f'{base}/{self.id}'
+        return base
+
+    def create_payload(self):
+        """Extend ``EntityCreateMixin.create_payload`` to nest under ``personal_access_token``."""
+        payload = {'personal_access_token': {'name': self.name}}
+        if getattr(self, 'expires_at', None):
+            payload['personal_access_token']['expires_at'] = self.expires_at
+        return payload
+
+    def create(self, create_missing=None):
+        """Extend ``EntityCreateMixin.create`` to keep the one-time ``token_value``.
+
+        The API returns the token value only in the create response, so the
+        created entity is populated directly from that response instead of
+        re-reading it from the server.
+        """
+        attrs = self.create_json(create_missing)
+        for field_name in self.get_fields():
+            if field_name in attrs:
+                setattr(self, field_name, attrs[field_name])
+        return self
