@@ -3719,6 +3719,19 @@ class HandleResponseTestCase(TestCase):
             [mock.call.raise_for_status(), mock.call.json()],
         )
 
+    def test_jsonapi_content(self):
+        """Give the response the JSON:API content type."""
+        response = mock.Mock()
+        response.headers = {'content-type': 'application/vnd.api+json'}
+        self.assertEqual(
+            entities._handle_response(response, 'foo'),
+            response.json.return_value,
+        )
+        self.assertEqual(
+            response.mock_calls,
+            [mock.call.raise_for_status(), mock.call.json()],
+        )
+
     def test_no_json_content(self):
         """Check if no JSON content type response return response.content."""
         response = mock.Mock()
@@ -4124,3 +4137,350 @@ class NotificationRecipientsTestCase(TestCase):
         cfg = config.ServerConfig(url='https://foo.bar', verify=False, auth=('foo', 'bar'))
         notifications = entities.NotificationRecipients(cfg, **notifications_kwargs)
         self.assertDictEqual(notifications_kwargs, json.loads(notifications.to_json()))
+
+
+class InsightsVulnerabilityEntityTestCase(TestCase):
+    """Tests for the Vulnerability entities behind the ``insights_cloud`` proxy."""
+
+    def setUp(self):
+        """Set a server configuration and an organization."""
+        self.cfg = config.ServerConfig(url='https://foo.bar', verify=False, auth=('foo', 'bar'))
+        self.org = entities.Organization(self.cfg, id=1)
+
+    def test_get_values_excludes_organization(self):
+        """``organization`` is a query parameter and must not leak into payloads."""
+        system = entities.VulnerabilitySystem(self.cfg, organization=self.org, id='uuid')
+        self.assertNotIn('organization', system.get_values())
+        self.assertNotIn('_organization', system.get_values())
+
+    def test_client_kwargs_scope_by_organization(self):
+        """``_client_kwargs`` puts ``organization_id`` in the query string."""
+        system = entities.VulnerabilitySystem(self.cfg, organization=self.org, id='uuid')
+        kwargs = system._client_kwargs()
+        self.assertEqual(kwargs['params'], {'organization_id': 1})
+        self.assertEqual(kwargs['headers']['Accept'], 'application/json')
+        self.assertEqual(kwargs['headers']['content-type'], 'application/vnd.api+json')
+        self.assertEqual(kwargs['auth'], ('foo', 'bar'))
+        self.assertIs(kwargs['verify'], False)
+
+    def test_client_kwargs_merge_params(self):
+        """Explicit params are merged with ``organization_id``."""
+        system = entities.VulnerabilitySystem(self.cfg, organization=self.org, id='uuid')
+        kwargs = system._client_kwargs({'filter': 'CVE-2018-10896', 'limit': 50})
+        self.assertEqual(
+            kwargs['params'], {'filter': 'CVE-2018-10896', 'limit': 50, 'organization_id': 1}
+        )
+
+    def test_vulnerability_system_path(self):
+        """Check ``VulnerabilitySystem`` path building, without trailing slashes."""
+        system = entities.VulnerabilitySystem(self.cfg, organization=self.org)
+        self.assertEqual(
+            system.path(),
+            'https://foo.bar/insights_cloud/api/vulnerability/v1/systems',
+        )
+        system.id = 'uuid'
+        self.assertEqual(
+            system.path('self'),
+            'https://foo.bar/insights_cloud/api/vulnerability/v1/systems/uuid',
+        )
+        self.assertEqual(
+            system.path('cves'),
+            'https://foo.bar/insights_cloud/api/vulnerability/v1/systems/uuid/cves',
+        )
+        self.assertEqual(
+            system.path('cves_ids'),
+            'https://foo.bar/insights_cloud/api/vulnerability/v1/systems/uuid/cves/ids',
+        )
+        self.assertEqual(
+            system.path('opt_out'),
+            'https://foo.bar/insights_cloud/api/vulnerability/v1/systems/opt_out',
+        )
+
+    def test_vulnerability_cve_path(self):
+        """Check ``VulnerabilityCVE`` path building."""
+        cve = entities.VulnerabilityCVE(self.cfg, organization=self.org, id='CVE-2018-10896')
+        base = 'https://foo.bar/insights_cloud/api/vulnerability/v1'
+        self.assertEqual(cve.path(), f'{base}/cves/CVE-2018-10896')
+        self.assertEqual(
+            cve.path('affected_systems'), f'{base}/cves/CVE-2018-10896/affected_systems'
+        )
+        self.assertEqual(
+            cve.path('affected_systems_ids'), f'{base}/cves/CVE-2018-10896/affected_systems/ids'
+        )
+        self.assertEqual(cve.path('business_risk'), f'{base}/cves/business_risk')
+        self.assertEqual(cve.path('status'), f'{base}/cves/status')
+
+    def test_vulnerability_overview_path(self):
+        """Check ``VulnerabilityOverview`` path building."""
+        overview = entities.VulnerabilityOverview(self.cfg, organization=self.org)
+        base = 'https://foo.bar/insights_cloud/api/vulnerability/v1/vulnerabilities/cves'
+        self.assertEqual(overview.path(), base)
+        self.assertEqual(overview.path('ids'), f'{base}/ids')
+
+    def test_vulnerability_feature_and_playbook_path(self):
+        """Check ``VulnerabilityFeature`` and ``VulnerabilityPlaybook`` path building."""
+        feature = entities.VulnerabilityFeature(
+            self.cfg, organization=self.org, id='cves_without_errata'
+        )
+        self.assertEqual(
+            feature.path('self'),
+            'https://foo.bar/insights_cloud/api/vulnerability/v1/feature/cves_without_errata',
+        )
+        playbook = entities.VulnerabilityPlaybook(
+            self.cfg, organization=self.org, id='rule|RULE_ID'
+        )
+        self.assertEqual(
+            playbook.path('self'),
+            'https://foo.bar/insights_cloud/api/vulnerability/v1/playbooks/templates/rule|RULE_ID',
+        )
+
+    def test_vulnerability_system_read(self):
+        """``VulnerabilitySystem.read`` unwraps the ``data`` envelope."""
+        system = entities.VulnerabilitySystem(self.cfg, organization=self.org, id='uuid')
+        response = mock.Mock()
+        response.json.return_value = {
+            'data': {
+                'insights_id': 'insights',
+                'host_type': 'rpmdnf',
+                'opt_out': False,
+                'os': 'RHEL 9.8',
+            },
+            'meta': {},
+        }
+        with mock.patch.object(client, 'get', return_value=response):
+            result = system.read()
+        self.assertEqual(result.insights_id, 'insights')
+        self.assertEqual(result.host_type, 'rpmdnf')
+        self.assertIs(result.opt_out, False)
+        self.assertEqual(result.os, 'RHEL 9.8')
+
+    def test_vulnerability_cve_read_flattens_attributes(self):
+        """``VulnerabilityCVE.read`` flattens the JSON:API ``attributes``."""
+        cve = entities.VulnerabilityCVE(self.cfg, organization=self.org, id='CVE-2018-10896')
+        response = mock.Mock()
+        response.json.return_value = {
+            'data': {
+                'id': 'CVE-2018-10896',
+                'type': 'cve',
+                'attributes': {
+                    'synopsis': 'CVE-2018-10896',
+                    'description': 'cloud-init: Man In The Middle',
+                    'impact': 'Low',
+                    'cvss3_score': '4.600',
+                    'business_risk_id': 0,
+                    'status_id': 0,
+                    'systems_status_detail': {'0': 1},
+                },
+            },
+            'meta': {},
+        }
+        with mock.patch.object(client, 'get', return_value=response):
+            result = cve.read()
+        self.assertEqual(result.id, 'CVE-2018-10896')
+        self.assertEqual(result.synopsis, 'CVE-2018-10896')
+        self.assertEqual(result.description, 'cloud-init: Man In The Middle')
+        self.assertEqual(result.impact, 'Low')
+        self.assertEqual(result.cvss3_score, '4.600')
+        self.assertEqual(result.business_risk_id, 0)
+        self.assertEqual(result.status_id, 0)
+        self.assertEqual(result.systems_status_detail, {'0': 1})
+
+    def test_search_json_remaps_data_to_results(self):
+        """``search_json`` adds a ``results`` key to the ``data``/``meta`` envelope."""
+        system = entities.VulnerabilitySystem(self.cfg, organization=self.org)
+        response = mock.Mock()
+        response.json.return_value = {'data': [{'id': 'uuid'}], 'meta': {'total_items': 1}}
+        with mock.patch.object(client, 'get', return_value=response) as get:
+            payload = system.search_json()
+        self.assertEqual(payload['results'], [{'id': 'uuid'}])
+        self.assertEqual(payload['data'], [{'id': 'uuid'}])
+        self.assertEqual(payload['meta'], {'total_items': 1})
+        get.assert_called_once_with(
+            'https://foo.bar/insights_cloud/api/vulnerability/v1/systems',
+            auth=('foo', 'bar'),
+            verify=False,
+            headers={'Accept': 'application/json', 'content-type': 'application/vnd.api+json'},
+            params={'organization_id': 1},
+        )
+
+    def test_vulnerability_cve_set_business_risk(self):
+        """``set_business_risk`` PATCHes the collection path with the CVE in the body."""
+        cve = entities.VulnerabilityCVE(self.cfg, organization=self.org, id='CVE-2018-10896')
+        response = mock.Mock()
+        response.status_code = 200
+        response.headers = {'content-type': 'application/json'}
+        response.json.return_value = {'updated': ['CVE-2018-10896'], 'meta': {}}
+        with mock.patch.object(client, 'patch', return_value=response) as patch:
+            updated = cve.set_business_risk(2, 'exposed')
+        self.assertEqual(updated, ['CVE-2018-10896'])
+        patch.assert_called_once_with(
+            'https://foo.bar/insights_cloud/api/vulnerability/v1/cves/business_risk',
+            json={
+                'cve': 'CVE-2018-10896',
+                'business_risk_id': 2,
+                'business_risk_text': 'exposed',
+            },
+            auth=('foo', 'bar'),
+            verify=False,
+            headers={'Accept': 'application/json', 'content-type': 'application/vnd.api+json'},
+            params={'organization_id': 1},
+        )
+
+    def test_vulnerability_system_opt_out(self):
+        """``set_opt_out`` PATCHes ``systems/opt_out`` with the inventory ID in the body."""
+        system = entities.VulnerabilitySystem(self.cfg, organization=self.org, id='uuid')
+        response = mock.Mock()
+        response.status_code = 200
+        response.headers = {'content-type': 'application/json'}
+        response.json.return_value = {'updated': ['uuid'], 'meta': {}}
+        with mock.patch.object(client, 'patch', return_value=response) as patch:
+            updated = system.set_opt_out()
+        self.assertEqual(updated, ['uuid'])
+        patch.assert_called_once_with(
+            'https://foo.bar/insights_cloud/api/vulnerability/v1/systems/opt_out',
+            json={'inventory_id': 'uuid', 'opt_out': True},
+            auth=('foo', 'bar'),
+            verify=False,
+            headers={'Accept': 'application/json', 'content-type': 'application/vnd.api+json'},
+            params={'organization_id': 1},
+        )
+
+    def test_self_path_concatenates_id(self):
+        """An ID beginning with ``//`` stays on the configured server."""
+        system = entities.VulnerabilitySystem(
+            self.cfg, organization=self.org, id='//evil.example.com/x'
+        )
+        self.assertEqual(
+            system.path('self'),
+            'https://foo.bar/insights_cloud/api/vulnerability/v1/systems///evil.example.com/x',
+        )
+        playbook = entities.VulnerabilityPlaybook(
+            self.cfg, organization=self.org, id='rule|RULE_ID'
+        )
+        self.assertEqual(
+            playbook.path('self'),
+            'https://foo.bar/insights_cloud/api/vulnerability/v1/playbooks/templates/rule|RULE_ID',
+        )
+
+    def test_client_kwargs_do_not_mutate_config_headers(self):
+        """``_client_kwargs`` copies the server config's headers dict."""
+        cfg = config.ServerConfig(url='https://foo.bar', verify=False, auth=('foo', 'bar'))
+        cfg.headers = {'x-custom': 'kept'}
+        system = entities.VulnerabilitySystem(cfg, organization=self.org, id='uuid')
+        kwargs = system._client_kwargs()
+        self.assertEqual(kwargs['headers']['x-custom'], 'kept')
+        self.assertEqual(kwargs['headers']['Accept'], 'application/json')
+        self.assertEqual(kwargs['headers']['content-type'], 'application/vnd.api+json')
+        self.assertEqual(cfg.headers, {'x-custom': 'kept'})
+
+    def test_set_opt_out_survives_read(self):
+        """``read()`` populates the ``opt_out`` field without shadowing ``set_opt_out``."""
+        system = entities.VulnerabilitySystem(self.cfg, organization=self.org, id='uuid')
+        get_response = mock.Mock()
+        get_response.json.return_value = {
+            'data': {
+                'insights_id': 'insights',
+                'host_type': 'rpmdnf',
+                'opt_out': False,
+                'os': 'RHEL 9.8',
+            },
+            'meta': {},
+        }
+        with mock.patch.object(client, 'get', return_value=get_response):
+            read_system = system.read()
+        self.assertIs(read_system.opt_out, False)
+        patch_response = mock.Mock()
+        patch_response.status_code = 200
+        patch_response.headers = {'content-type': 'application/json'}
+        patch_response.json.return_value = {'updated': ['uuid'], 'meta': {}}
+        with mock.patch.object(client, 'patch', return_value=patch_response):
+            self.assertEqual(read_system.set_opt_out(), ['uuid'])
+
+    def test_vulnerability_overview_filter(self):
+        """``filter`` POSTs the ``cve_list`` to the base path."""
+        overview = entities.VulnerabilityOverview(self.cfg, organization=self.org)
+        response = mock.Mock()
+        response.status_code = 200
+        response.headers = {'content-type': 'application/json'}
+        response.json.return_value = {'data': [], 'meta': {'total_items': 0}}
+        with mock.patch.object(client, 'post', return_value=response) as post:
+            overview.filter(['CVE-2018-10896'])
+        post.assert_called_once_with(
+            'https://foo.bar/insights_cloud/api/vulnerability/v1/vulnerabilities/cves',
+            json={'cve_list': ['CVE-2018-10896']},
+            auth=('foo', 'bar'),
+            verify=False,
+            headers={'Accept': 'application/json', 'content-type': 'application/vnd.api+json'},
+            params={'organization_id': 1},
+        )
+
+
+class PersonalAccessTokenTestCase(TestCase):
+    """Tests for :class:`nailgun.entities.PersonalAccessToken`."""
+
+    def setUp(self):
+        """Set a server configuration at ``self.cfg``."""
+        self.cfg = config.ServerConfig(url='https://foo.bar', verify=False, auth=('foo', 'bar'))
+
+    def test_path(self):
+        """Check path building under ``/api/v2/users/:user_id``."""
+        token = entities.PersonalAccessToken(self.cfg, user_id=6, name='my-token')
+        self.assertEqual(token.path(), 'https://foo.bar/api/v2/users/6/personal_access_tokens')
+        token.id = 14
+        self.assertEqual(
+            token.path('self'),
+            'https://foo.bar/api/v2/users/6/personal_access_tokens/14',
+        )
+
+    def test_create_payload(self):
+        """The payload is nested under ``personal_access_token``."""
+        token = entities.PersonalAccessToken(self.cfg, user_id=6, name='my-token')
+        self.assertEqual(token.create_payload(), {'personal_access_token': {'name': 'my-token'}})
+
+    def test_get_values_excludes_token_value(self):
+        """``token_value`` is hidden from repr and serialization but stays readable."""
+        token = entities.PersonalAccessToken(self.cfg, user_id=6, name='my-token')
+        token.token_value = 'secret'
+        self.assertNotIn('token_value', token.get_values())
+        self.assertNotIn('secret', repr(token))
+        self.assertNotIn('secret', token.to_json())
+        self.assertEqual(token.token_value, 'secret')
+
+    def test_create_missing_requires_user_id(self):
+        """A missing ``user_id`` is not auto-generated."""
+        token = entities.PersonalAccessToken(self.cfg, name='my-token')
+        with self.assertRaises(ValueError):
+            token.create_missing()
+
+    def test_create_payload_includes_expires_at(self):
+        """A supplied ``expires_at`` reaches the payload; an absent one is omitted."""
+        token = entities.PersonalAccessToken(
+            self.cfg, user_id=6, name='my-token', expires_at='2027-01-01'
+        )
+        self.assertEqual(
+            token.create_payload(),
+            {'personal_access_token': {'name': 'my-token', 'expires_at': '2027-01-01'}},
+        )
+        token_no_expiry = entities.PersonalAccessToken(self.cfg, user_id=6, name='my-token')
+        self.assertEqual(
+            token_no_expiry.create_payload(), {'personal_access_token': {'name': 'my-token'}}
+        )
+
+    def test_create_keeps_token_value(self):
+        """``create`` populates the entity from the create response."""
+        token = entities.PersonalAccessToken(self.cfg, user_id=6, name='my-token')
+        response = mock.Mock()
+        response.json.return_value = {
+            'id': 14,
+            'name': 'my-token',
+            'token_value': 'secret',
+            'user_id': 6,
+            'expires_at': None,
+        }
+        with mock.patch.object(client, 'post', return_value=response):
+            created = token.create()
+        self.assertIs(created, token)
+        self.assertEqual(created.id, 14)
+        self.assertEqual(created.name, 'my-token')
+        self.assertEqual(created.token_value, 'secret')
+        self.assertEqual(created.user_id, 6)
